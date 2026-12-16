@@ -105,6 +105,8 @@ final class EraStore: ObservableObject {
 
 extension EraStore: SongRepository {
     func insertSong(_ song: Song) { context.insert(song); save() }
+    /// Inserts a song into the store context without saving immediately (for batch imports).
+    func stageInsertSong(_ song: Song) { context.insert(song) }
     func deleteSong(_ song: Song) {
         let song = resolve(song)
         for playlist in (try? allPlaylists()) ?? [] {
@@ -223,6 +225,13 @@ extension EraStore: TagRepository {
         if let existing = try? tag(named: name) { return existing }
         let tag = Tag(name: name, scope: scope, isStatus: isStatus)
         context.insert(tag); save()
+        return tag
+    }
+    /// Finds or inserts a tag without saving immediately (for batch imports).
+    func makeTagDeferred(named name: String, scope: Tag.Scope = .personal, isStatus: Bool = false) -> Tag {
+        if let existing = try? tag(named: name) { return existing }
+        let tag = Tag(name: name, scope: scope, isStatus: isStatus)
+        context.insert(tag)
         return tag
     }
     func deleteTag(_ tag: Tag) { context.delete(resolve(tag)); save() }

@@ -24,9 +24,12 @@ final class ImportManager: ObservableObject {
     static let shared = ImportManager()
 
     @Published var isImporting = false
+    @Published var progress: ImportProgress?
     @Published var message: String?
     @Published var staged: [StagedImport] = []
     @Published var showMassImport = false
+
+    private var cancelRequested = false
 
     // Security-scoped URLs (folder picks use asCopy: false). Access stays open
     // from staging until the import is confirmed or cancelled, because the
@@ -45,8 +48,14 @@ final class ImportManager: ObservableObject {
     }
 
     func cancelStaging() {
+        cancelRequested = true
         staged = []
+        progress = nil
         releaseScopes()
+    }
+
+    func cancelCurrentOperation() {
+        cancelRequested = true
     }
 
     static let supportedExtensions: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "caf", "flac"]
@@ -64,62 +73,125 @@ final class ImportManager: ObservableObject {
     func importFiles(_ urls: [URL], into store: EraStore, linkTo song: Song? = nil, versionName: String = "OG") async {
         releaseScopes()
         holdScopes(for: urls)
-        defer { releaseScopes() }
+        defer {
+            progress = nil
+            isImporting = false
+            cancelRequested = false
+            releaseScopes()
+        }
         let targets = expandFolders(urls)
+        cancelRequested = false
         isImporting = true
+        var currentProgress = ImportProgress(phase: .importing, total: targets.count)
+        progress = currentProgress
+
         var imported = 0, dupes = 0, relinked = 0
         var errors: [(String, String)] = []
+        var touchedSongs: [UUID: Song] = [:]
+        var cancelled = false
+
         for source in targets {
+            if cancelRequested || Task.isCancelled {
+                cancelled = true
+                break
+            }
             let name = source.lastPathComponent
+            currentProgress.advance(to: name)
+            progress = currentProgress
+
             let ext = source.pathExtension.lowercased()
             guard Self.supportedExtensions.contains(ext) else {
                 errors.append((name, String(localized: "Unsupported format")))
+                currentProgress.finishOne()
+                progress = currentProgress
                 continue
             }
             do {
-                let data = try Data(contentsOf: source)
-                let outcome = try await storeOne(data: data, ext: ext, name: name, into: store, linkTo: song, versionName: versionName)
-                switch outcome {
-                case .imported: imported += 1
-                case .duplicate: dupes += 1
-                case .relinked: relinked += 1
+                let result = try await storeOne(
+                    sourceURL: source,
+                    ext: ext,
+                    name: name,
+                    into: store,
+                    linkTo: song,
+                    versionName: versionName,
+                    save: false
+                )
+                switch result.outcome {
+                case .imported:
+                    imported += 1
+                    if let s = result.song { touchedSongs[s.id] = s }
+                case .duplicate:
+                    dupes += 1
+                case .relinked:
+                    relinked += 1
                 }
             } catch {
                 errors.append((name, error.localizedDescription))
             }
+            currentProgress.finishOne()
+            progress = currentProgress
         }
-        isImporting = false
-        store.suggestPacksFromLibrary()
-        if imported > 0, let songs = try? store.allSongs() {
-            SpotlightIndexer.reindex(songs: songs)
+
+        if imported > 0 || relinked > 0 {
+            store.save()
         }
-        message = summary(imported: imported, dupes: dupes, relinked: relinked, errors: errors)
+        if imported > 0 {
+            store.suggestPacksFromLibrary()
+            SpotlightIndexer.update(songs: Array(touchedSongs.values))
+        }
+        message = summary(imported: imported, dupes: dupes, relinked: relinked, errors: errors, cancelled: cancelled)
     }
 
     /// relinked: bekannte Version (z.B. aus einem Backup), deren Audiodatei fehlte, hat ihre Datei zurueck.
     enum StoreOutcome { case imported, duplicate, relinked }
 
+    struct StoreResult {
+        let outcome: StoreOutcome
+        let song: Song?
+    }
+
     @discardableResult
-    func storeOne(data: Data, ext: String, name: String, into store: EraStore, linkTo song: Song?, versionName: String, versionTitle: String? = nil, year: Int? = nil, statusName: String? = nil, tagNames: [String] = []) async throws -> StoreOutcome {
-        // Hash vor dem Kopieren (Spec 13.2)
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
-        try data.write(to: tmp, options: .atomic)
-        defer { try? FileManager.default.removeItem(at: tmp) }
+    func storeOne(
+        sourceURL: URL,
+        ext: String,
+        name: String,
+        into store: EraStore,
+        linkTo song: Song?,
+        versionName: String,
+        versionTitle: String? = nil,
+        year: Int? = nil,
+        statusName: String? = nil,
+        tagNames: [String] = [],
+        save: Bool = true
+    ) async throws -> StoreResult {
+        // Stream-friendly staging via FileManager.copyItem (avoids loading large WAV/FLAC files into RAM).
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
+        try fm.copyItem(at: sourceURL, to: tmp)
+        var tmpConsumed = false
+        defer {
+            if !tmpConsumed { try? fm.removeItem(at: tmp) }
+        }
+
         guard let hashed = await AudioHasher.hash(url: tmp) else {
             throw NSError(domain: "EraImport", code: 1, userInfo: [NSLocalizedDescriptionKey: String(localized: "Audio file could not be read")])
         }
         if let existing = try store.version(matchingHash: hashed.hash, duration: hashed.duration) {
-            let target = LibraryFiles.url(for: existing)
-            if !FileManager.default.fileExists(atPath: target.path) {
-                try data.write(to: target, options: .atomic)
-                return .relinked
+            let targetURL = LibraryFiles.url(for: existing)
+            if !fm.fileExists(atPath: targetURL.path) {
+                try moveOrCopy(from: tmp, to: targetURL)
+                tmpConsumed = true
+                return StoreResult(outcome: .relinked, song: existing.song)
             }
-            return .duplicate // Dupe-Fall: Hinweis statt zweiter Version (Spec 4)
+            return StoreResult(outcome: .duplicate, song: existing.song)
         }
+
         let meta = await MetadataService.read(url: tmp)
         let versionID = UUID()
         let fileName = "\(versionID.uuidString).\(ext)"
-        try data.write(to: LibraryFiles.root.appendingPathComponent(fileName), options: .atomic)
+        let destination = LibraryFiles.root.appendingPathComponent(fileName)
+        try moveOrCopy(from: tmp, to: destination)
+        tmpConsumed = true
 
         var artworkFile: String?
         if let art = meta.artworkData {
@@ -131,11 +203,14 @@ final class ImportManager: ObservableObject {
         let version = SongVersion(name: versionName, fileName: fileName, pcmHash: hashed.hash, duration: hashed.duration, year: year ?? meta.year)
         version.id = versionID
         version.artworkFile = artworkFile
-        if song != nil { version.titleOverride = versionTitle }
 
         let target: Song
         if let song {
-            target = song
+            target = store.resolve(song)
+            version.titleOverride = versionTitle
+            version.sortIndex = (target.versions.map(\.sortIndex).max() ?? -1) + 1
+            target.versions.append(version)
+            version.song = target
         } else {
             target = Song(
                 title: meta.title?.isEmpty == false ? meta.title! : fallbackTitle(from: name),
@@ -149,90 +224,151 @@ final class ImportManager: ObservableObject {
             target.versions.append(version)
             version.song = target
             target.primaryVersionID = version.id
-            store.insertSong(target)
-        }
-        if song != nil {
-            version.sortIndex = (target.versions.map(\.sortIndex).max() ?? -1) + 1
-            target.versions.append(version)
-            version.song = target
+            store.stageInsertSong(target)
         }
         if let statusName, let status = try? store.tag(named: statusName) {
             if !target.tags.contains(where: { $0.id == status.id }) { target.tags.append(status) }
         }
         for tagName in tagNames {
-            let tag = store.makeTag(named: tagName)
+            let tag = store.makeTagDeferred(named: tagName)
             if !target.tags.contains(where: { $0.id == tag.id }) { target.tags.append(tag) }
         }
-        store.save()
-        return .imported
+        if save { store.save() }
+        return StoreResult(outcome: .imported, song: target)
+    }
+
+    private func moveOrCopy(from source: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            try fm.removeItem(at: destination)
+        }
+        do {
+            try fm.moveItem(at: source, to: destination)
+        } catch {
+            try fm.copyItem(at: source, to: destination)
+            try? fm.removeItem(at: source)
+        }
     }
 
     // MARK: - Massenimport (Staging + Vorschlaege, ein Durchgang - Spec 4)
 
     func stage(_ urls: [URL], existing songs: [Song]) async {
-        releaseScopes()
+        if staged.isEmpty { releaseScopes() }
         holdScopes(for: urls)
         let targets = expandFolders(urls)
+        cancelRequested = false
+        var currentProgress = ImportProgress(phase: .staging, total: targets.count)
+        progress = currentProgress
+        defer {
+            progress = nil
+            cancelRequested = false
+        }
+
         var items: [StagedImport] = []
         let candidates = songs.map { TitleCandidate(id: $0.id, title: $0.title, artist: $0.artist) }
         for source in targets {
+            if cancelRequested || Task.isCancelled { break }
             let name = source.lastPathComponent
+            currentProgress.advance(to: name)
+            progress = currentProgress
+
             let ext = source.pathExtension.lowercased()
             guard Self.supportedExtensions.contains(ext) else {
                 var item = StagedImport(sourceURL: source, name: name, title: name, artist: "", album: "")
                 item.error = String(localized: "Unsupported format")
                 items.append(item)
+                currentProgress.finishOne()
+                progress = currentProgress
                 continue
             }
             var item = StagedImport(sourceURL: source, name: name, title: fallbackTitle(from: name), artist: "", album: "")
-            if let data = try? Data(contentsOf: source) {
-                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
-                try? data.write(to: tmp)
-                let meta = await MetadataService.read(url: tmp)
-                if let t = meta.title, !t.isEmpty { item.title = t }
-                item.artist = meta.artist ?? ""
-                item.album = meta.album ?? ""
-                item.year = meta.year
-                try? FileManager.default.removeItem(at: tmp)
-            }
+            let meta = await MetadataService.read(url: source)
+            if let t = meta.title, !t.isEmpty { item.title = t }
+            item.artist = meta.artist ?? ""
+            item.album = meta.album ?? ""
+            item.year = meta.year
             if let hit = TitleMatching.suggest(title: item.title, artist: item.artist, in: candidates) {
                 item.suggestedSongID = hit.id
-                if let name = hit.versionName { item.versionName = name }
+                if let suggestedName = hit.versionName { item.versionName = suggestedName }
             }
             items.append(item)
+            currentProgress.finishOne()
+            progress = currentProgress
         }
-        staged = items
-        if !items.isEmpty { showMassImport = true }
+        if !items.isEmpty {
+            staged.append(contentsOf: items)
+            showMassImport = true
+        }
     }
 
     func confirmStaged(into store: EraStore, songs: [Song]) async {
         let items = staged
         staged = []
-        defer { releaseScopes() }
+        cancelRequested = false
         isImporting = true
+        defer {
+            progress = nil
+            isImporting = false
+            cancelRequested = false
+            releaseScopes()
+        }
+
+        let validItems = items.filter { $0.error == nil }
+        var currentProgress = ImportProgress(phase: .importing, total: validItems.count)
+        progress = currentProgress
+
         var imported = 0, dupes = 0, relinked = 0
         var errors: [(String, String)] = []
-        for item in items where item.error == nil {
+        var touchedSongs: [UUID: Song] = [:]
+        var cancelled = false
+
+        for item in validItems {
+            if cancelRequested || Task.isCancelled {
+                cancelled = true
+                break
+            }
+            currentProgress.advance(to: item.name)
+            progress = currentProgress
+
             do {
-                let data = try Data(contentsOf: item.sourceURL)
                 let link = item.linkToSongID.flatMap { id in songs.first { $0.id == id } }
-                let outcome = try await storeOne(data: data, ext: item.sourceURL.pathExtension.lowercased(), name: item.name, into: store, linkTo: link, versionName: item.versionName, versionTitle: link.flatMap { TitleMatching.versionTitle(importing: item.title, songTitle: $0.title) }, year: item.year, statusName: item.statusName, tagNames: item.tagNames)
-                switch outcome {
+                let result = try await storeOne(
+                    sourceURL: item.sourceURL,
+                    ext: item.sourceURL.pathExtension.lowercased(),
+                    name: item.name,
+                    into: store,
+                    linkTo: link,
+                    versionName: item.versionName,
+                    versionTitle: link.flatMap { TitleMatching.versionTitle(importing: item.title, songTitle: $0.title) },
+                    year: item.year,
+                    statusName: item.statusName,
+                    tagNames: item.tagNames,
+                    save: false
+                )
+                switch result.outcome {
                 case .imported:
                     imported += 1
-                case .duplicate: dupes += 1
-                case .relinked: relinked += 1
+                    if let s = result.song { touchedSongs[s.id] = s }
+                case .duplicate:
+                    dupes += 1
+                case .relinked:
+                    relinked += 1
                 }
             } catch {
                 errors.append((item.name, error.localizedDescription))
             }
+            currentProgress.finishOne()
+            progress = currentProgress
         }
-        isImporting = false
-        store.suggestPacksFromLibrary()
-        if imported > 0, let songs = try? store.allSongs() {
-            SpotlightIndexer.reindex(songs: songs)
+
+        if imported > 0 || relinked > 0 {
+            store.save()
         }
-        message = summary(imported: imported, dupes: dupes, relinked: relinked, errors: errors)
+        if imported > 0 {
+            store.suggestPacksFromLibrary()
+            SpotlightIndexer.update(songs: Array(touchedSongs.values))
+        }
+        message = summary(imported: imported, dupes: dupes, relinked: relinked, errors: errors, cancelled: cancelled)
     }
 
     // MARK: - Hilfe
@@ -267,15 +403,13 @@ final class ImportManager: ObservableObject {
                 continue
             }
             do {
-                let data = try Data(contentsOf: source)
-                lines.append("\(name): read \(data.count) bytes")
-                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
-                try data.write(to: tmp)
-                let hashed = await AudioHasher.hash(url: tmp)
+                let attrs = try FileManager.default.attributesOfItem(atPath: source.path)
+                let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                lines.append("\(name): size \(size) bytes")
+                let hashed = await AudioHasher.hash(url: source)
                 lines.append("\(name): hash=\(hashed == nil ? "NIL [\(AudioHasher.lastError)]" : "ok") duration=\(hashed?.duration ?? -1)")
-                try? FileManager.default.removeItem(at: tmp)
-                let outcome = try await storeOne(data: data, ext: ext, name: name, into: store, linkTo: nil, versionName: "OG")
-                lines.append("\(name): \(outcome == .imported ? "IMPORTED" : "DUPE")")
+                let result = try await storeOne(sourceURL: source, ext: ext, name: name, into: store, linkTo: nil, versionName: "OG")
+                lines.append("\(name): \(result.outcome == .imported ? "IMPORTED" : "DUPE")")
             } catch {
                 lines.append("\(name): ERROR \(error.localizedDescription)")
             }
@@ -285,7 +419,7 @@ final class ImportManager: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    private func summary(imported: Int, dupes: Int, relinked: Int = 0, errors: [(String, String)]) -> String? {
+    private func summary(imported: Int, dupes: Int, relinked: Int = 0, errors: [(String, String)], cancelled: Bool = false) -> String? {
         var parts: [String] = []
         if imported > 0 { parts.append(String(localized: "\(imported) songs imported")) }
         if relinked > 0 { parts.append(String(localized: "\(relinked) missing audio files restored")) }
@@ -298,6 +432,7 @@ final class ImportManager: ObservableObject {
                 parts.append(String(localized: "\(errors.count) files not imported (\(reasons.joined(separator: ", ")))"))
             }
         }
+        if cancelled { parts.append(String(localized: "Import cancelled")) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }

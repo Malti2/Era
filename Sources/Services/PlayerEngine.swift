@@ -1,10 +1,12 @@
 import Foundation
 import AVFoundation
 import MediaPlayer
+import os
 
 @MainActor
 final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     static let shared = PlayerEngine()
+    private static let log = Logger(subsystem: "de.malte.era", category: "player")
 
     @Published var queue: [SongVersion] = []
     @Published var current: SongVersion?
@@ -63,8 +65,12 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     // background (UIBackgroundModes audio) and audio survives minimising.
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
-        try? session.setActive(true, options: .notifyOthersOnDeactivation)
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+        } catch {
+            Self.log.error("audio session setup failed: \(error.localizedDescription)")
+        }
     }
 
     private func handleDidBecomeActive() {
@@ -141,8 +147,14 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     /// Puts the last queue back (paused) so the mini player is there after a relaunch.
     func restoreSession() {
-        guard current == nil, let store, let snapshot = PlaybackSnapshot.load(),
-              let versions = try? store.allVersions() else { return }
+        guard current == nil, let store, let snapshot = PlaybackSnapshot.load() else { return }
+        let versions: [SongVersion]
+        do {
+            versions = try store.allVersions()
+        } catch {
+            Self.log.error("restoreSession failed to fetch versions: \(error.localizedDescription)")
+            return
+        }
         let byID = Dictionary(versions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard let restored = snapshot.restored(available: Set(byID.keys), durations: byID.mapValues(\.duration)),
               let version = byID[restored.current] else { return }
@@ -150,7 +162,8 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         current = version
         repeatMode = snapshot.repeatMode
         shuffle = snapshot.shuffle
-        if let loaded = try? AVAudioPlayer(contentsOf: LibraryFiles.url(for: version)) {
+        do {
+            let loaded = try AVAudioPlayer(contentsOf: LibraryFiles.url(for: version))
             loaded.delegate = self
             loaded.enableRate = true
             loaded.rate = rate
@@ -158,7 +171,8 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
             loaded.currentTime = restored.position
             audio = loaded
             duration = loaded.duration
-        } else {
+        } catch {
+            Self.log.warning("restoreSession could not preload \(version.fileName): \(error.localizedDescription)")
             duration = version.duration
         }
         currentTime = restored.position
@@ -184,11 +198,23 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    private func saveContext(for song: Song, action: String) {
+        if let store, song.modelContext === store.context {
+            store.save()
+            return
+        }
+        do {
+            try song.modelContext?.save()
+        } catch {
+            Self.log.error("\(action) save failed: \(error.localizedDescription)")
+        }
+    }
+
     private func markPlayed(_ version: SongVersion) {
         guard countsAsNewPlay, let song = version.song else { return }
         song.playCount += 1
         song.lastPlayedAt = Date()
-        try? song.modelContext?.save()
+        saveContext(for: song, action: "markPlayed")
     }
 
     private func recordPlayEvent(finished: Bool) {
@@ -198,13 +224,13 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let event = PlayEvent(date: Date(), seconds: seconds, songID: song.id,
                               title: version.displayTitle, artist: version.displayArtist)
         song.modelContext?.insert(event)
-        try? song.modelContext?.save()
+        saveContext(for: song, action: "recordPlayEvent")
     }
 
     private func saveResumePosition() {
         guard let song = current?.song else { return }
         song.resumePosition = currentTime
-        try? song.modelContext?.save()
+        saveContext(for: song, action: "saveResumePosition")
     }
 
     func toggle() {
@@ -261,14 +287,21 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard nextAudio == nil, AppSettings.transitionStyle != .off, !sleepTimer.fadesAtTrackEnd,
               let next = linearSuccessor(), next.id != current?.id || repeatMode == 2 else { return }
         let url = LibraryFiles.url(for: next)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let player = try? AVAudioPlayer(contentsOf: url) else { return }
-        player.delegate = self
-        player.enableRate = true
-        player.rate = rate
-        player.prepareToPlay()
-        nextAudio = player
-        nextVersion = next
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            Self.log.warning("prepareNext skipped missing file: \(next.fileName)")
+            return
+        }
+        do {
+            let player = try AVAudioPlayer(contentsOf: url)
+            player.delegate = self
+            player.enableRate = true
+            player.rate = rate
+            player.prepareToPlay()
+            nextAudio = player
+            nextVersion = next
+        } catch {
+            Self.log.warning("prepareNext failed for \(next.fileName): \(error.localizedDescription)")
+        }
     }
 
     private func cancelTransition() {
@@ -348,10 +381,19 @@ final class PlayerEngine: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func syncCrackle() {
         let enabled = AppSettings.bool(AppSettings.crackleEnabledKey, default: false)
         if enabled, isPlaying, current != nil {
-            if crackle == nil, let url = Bundle.main.url(forResource: "vinyl-crackle", withExtension: "wav") {
-                crackle = try? AVAudioPlayer(contentsOf: url)
-                crackle?.numberOfLoops = -1
-                crackle?.prepareToPlay()
+            if crackle == nil {
+                if let url = Bundle.main.url(forResource: "vinyl-crackle", withExtension: "wav") {
+                    do {
+                        let player = try AVAudioPlayer(contentsOf: url)
+                        player.numberOfLoops = -1
+                        player.prepareToPlay()
+                        crackle = player
+                    } catch {
+                        Self.log.warning("vinyl crackle load failed: \(error.localizedDescription)")
+                    }
+                } else {
+                    Self.log.warning("vinyl-crackle.wav missing from app bundle")
+                }
             }
             crackle?.volume = Float(AppSettings.crackleVolume)
             crackle?.play()

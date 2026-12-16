@@ -11,6 +11,7 @@ struct ContentView: View {
     @EnvironmentObject private var store: EraStore
     @EnvironmentObject private var playlistPicker: PlaylistPickerCoordinator
     @EnvironmentObject private var libraryActions: LibraryActionCoordinator
+    @EnvironmentObject private var songSheets: SongSheetCoordinator
     @State private var selection: AppScreen = .home
     @AppStorage(AppSettings.librarySectionKey) private var librarySectionRaw = LibrarySection.songs.rawValue
     @State private var showNowPlaying = false
@@ -60,6 +61,8 @@ struct ContentView: View {
         .sheet(isPresented: $showNowPlaying) { NowPlayingView() }
         .sheet(isPresented: $showStats) { NavigationStack { StatsView() } }
         .sheet(isPresented: $playlistPicker.isPresented) { PlaylistPickerSheet(songs: playlistPicker.songs) }
+        .sheet(item: $songSheets.drawerSong) { song in VersionDrawer(song: song) }
+        .sheet(item: $songSheets.shareItem) { item in ShareSheet(items: [item.url]) }
         .sheet(isPresented: $showUpdatePrompt) {
             let demoRelease = UpdateService.Release(
                 version: "27.0.3", notes: "Preview of the update drawer.",

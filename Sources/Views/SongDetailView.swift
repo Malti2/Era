@@ -359,9 +359,7 @@ struct SongContextMenu: View {
     @EnvironmentObject private var player: PlayerEngine
     @EnvironmentObject private var store: EraStore
     @EnvironmentObject private var playlistPicker: PlaylistPickerCoordinator
-    @State private var showDrawer = false
-    @State private var shareItem: ShareItem?
-    @State private var menuVersion: SongVersion?
+    @EnvironmentObject private var songSheets: SongSheetCoordinator
 
     var body: some View {
         Group {
@@ -377,7 +375,7 @@ struct SongContextMenu: View {
             Button { playlistPicker.present([song]) } label: { Label("Add to Playlist", systemImage: "text.badge.plus") }
             Button { player.startRadio(from: song) } label: { Label("Start Radio", systemImage: "dot.radiowaves.left.and.right") }
             Menu {
-                Button { showDrawer = true } label: { Label("Add", systemImage: "plus") }
+                Button { songSheets.presentVersionDrawer(for: song) } label: { Label("Add", systemImage: "plus") }
                 Divider()
                 ForEach(song.sortedVersions) { version in
                     Button {
@@ -400,14 +398,12 @@ struct SongContextMenu: View {
             if let v = song.primaryVersion {
                 let url = LibraryFiles.url(for: v)
                 if FileManager.default.fileExists(atPath: url.path) {
-                    Button { shareItem = ShareItem(url: url) } label: {
+                    Button { songSheets.presentShare(url: url) } label: {
                         Label("Share", systemImage: "square.and.arrow.up")
                     }
                 }
             }
         }
-        .sheet(isPresented: $showDrawer) { VersionDrawer(song: song) }
-        .sheet(item: $shareItem) { item in ShareSheet(items: [item.url]) }
     }
 
     private func versionLabel(_ version: SongVersion) -> String {
