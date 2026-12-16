@@ -295,7 +295,7 @@ final class ImportManager: ObservableObject {
             currentProgress.finishOne()
             progress = currentProgress
         }
-        if !items.isEmpty {
+        if !cancelRequested && !Task.isCancelled && !items.isEmpty {
             staged.append(contentsOf: items)
             showMassImport = true
         }
