@@ -103,7 +103,7 @@ struct MassImportView: View {
                 if let index = importer.staged.firstIndex(where: { $0.id == target.id }) {
                     MassImportSongPickerView(
                         songs: songs,
-                        suggestedID: importer.staged[index].suggestedSongID,
+                        suggestedID: $importer.staged[index].suggestedSongID,
                         selectedID: $importer.staged[index].linkToSongID
                     )
                 }
@@ -254,7 +254,7 @@ struct MassImportView: View {
 /// Searchable song picker sheet for linking a staged import file as a version of an existing song.
 struct MassImportSongPickerView: View {
     let songs: [Song]
-    let suggestedID: UUID?
+    @Binding var suggestedID: UUID?
     @Binding var selectedID: UUID?
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
@@ -275,6 +275,7 @@ struct MassImportSongPickerView: View {
                 Section {
                     Button {
                         selectedID = nil
+                        suggestedID = nil
                         dismiss()
                     } label: {
                         HStack {
