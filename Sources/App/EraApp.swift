@@ -7,6 +7,7 @@ struct EraApp: App {
     @State private var store: EraStore
     @StateObject private var playlistPicker = PlaylistPickerCoordinator()
     @StateObject private var libraryActions = LibraryActionCoordinator()
+    @StateObject private var songSheets = SongSheetCoordinator()
 
     init() {
         let context = ModelContext(container)
@@ -47,6 +48,7 @@ struct EraApp: App {
                 .environmentObject(ImportManager.shared)
                 .environmentObject(playlistPicker)
                 .environmentObject(libraryActions)
+                .environmentObject(songSheets)
         }
         .modelContainer(container)
         .commands {

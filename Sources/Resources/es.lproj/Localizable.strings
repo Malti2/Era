@@ -675,3 +675,11 @@
 "Add marker" = "Añadir marcador";
 "Toggle favorite" = "Cambiar favorito";
 "Stop after this track" = "Parar después de esta canción";
+"Import cancelled" = "Importación cancelada";
+"Preparing files…" = "Preparando archivos…";
+"Stop Import" = "Detener importación";
+"Link All Suggestions" = "Vincular todas las sugerencias";
+"Choose Song" = "Elegir canción";
+"Search songs" = "Buscar canciones";
+"Suggested" = "Sugerido";
+"No matching songs" = "No hay canciones coincidentes";
