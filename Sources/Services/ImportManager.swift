@@ -125,6 +125,9 @@ final class ImportManager: ObservableObject {
                 case .relinked:
                     relinked += 1
                 }
+            } catch is CancellationError {
+                cancelled = true
+                break
             } catch {
                 errors.append((name, error.localizedDescription))
             }
@@ -176,6 +179,7 @@ final class ImportManager: ObservableObject {
         guard let hashed = await AudioHasher.hash(url: tmp) else {
             throw NSError(domain: "EraImport", code: 1, userInfo: [NSLocalizedDescriptionKey: String(localized: "Audio file could not be read")])
         }
+        if cancelRequested || Task.isCancelled { throw CancellationError() }
         if let existing = try store.version(matchingHash: hashed.hash, duration: hashed.duration) {
             let targetURL = LibraryFiles.url(for: existing)
             if !fm.fileExists(atPath: targetURL.path) {
@@ -187,6 +191,7 @@ final class ImportManager: ObservableObject {
         }
 
         let meta = await MetadataService.read(url: tmp)
+        if cancelRequested || Task.isCancelled { throw CancellationError() }
         let versionID = UUID()
         let fileName = "\(versionID.uuidString).\(ext)"
         let destination = LibraryFiles.root.appendingPathComponent(fileName)
@@ -354,6 +359,9 @@ final class ImportManager: ObservableObject {
                 case .relinked:
                     relinked += 1
                 }
+            } catch is CancellationError {
+                cancelled = true
+                break
             } catch {
                 errors.append((item.name, error.localizedDescription))
             }
