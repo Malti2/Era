@@ -54,8 +54,8 @@ extension EraStore {
     /// bleibt stehen). Gibt die Anzahl entfernter Eintraege zurueck.
     @discardableResult
     func deduplicatePlaylist(playlistID: UUID) -> Int {
-        guard let playlist = ((try? allPlaylists()) ?? []).first(where: { $0.id == playlistID }) else { return 0 }
-        let playlist = resolve(playlist)
+        guard let found = ((try? allPlaylists()) ?? []).first(where: { $0.id == playlistID }) else { return 0 }
+        let playlist = resolve(found)
         let ordered = playlist.sortedEntries
         let positions = Set(LibraryHealth.duplicateEntryPositions(in: ordered.map { $0.song?.id }))
         guard !positions.isEmpty else { return 0 }
